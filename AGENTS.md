@@ -136,3 +136,39 @@ These are practices (some new, some evergreen) that I consider especially import
 • **Menu Structure**: Create NSMenu with submenus for complex layouts
 • **Status Bar Integration**: Use NSStatusItem for menu bar presence
 • **App Delegate Pattern**: Use NSApplicationDelegate for proper app lifecycle management
+
+## Release Management Best Practices
+
+### GitHub Release Process
+• **ALWAYS build and upload DMG files** when creating releases
+• **Complete release checklist**:
+  1. Update version number in Info.plist (CFBundleShortVersionString and CFBundleVersion)
+  2. Commit changes with proper version tag
+  3. Create git tag with detailed release notes
+  4. Push code and tag to repository
+  5. **BUILD DMG file** using build scripts (build.sh or build_dmg.sh)
+  6. **Upload DMG to GitHub release** using `gh release upload` or manually
+  7. Verify release is complete with downloadable assets
+
+### DMG Building Process
+• **Use existing build scripts**: Check for build.sh, build_dmg.sh, or create_dmg.sh
+• **Build location**: DMG files are typically stored in build/releases/ directory
+• **Naming convention**: Use format like "Snap-v1.0.3.dmg" for consistency
+• **Upload command**: `gh release upload v1.0.3 build/releases/Snap-v1.0.3.dmg`
+
+### Release Notes Best Practices
+• **Include detailed changelog** with technical improvements
+• **Mention code statistics** (lines added/removed, files changed)
+• **Highlight new features** and bug fixes
+• **Use proper markdown formatting** for GitHub display
+• **Include technical details** for developers
+
+### Common Release Mistakes to Avoid
+• ❌ Creating release without DMG file - users can't download the app
+• ❌ Forgetting to update version numbers in Info.plist
+• ❌ Not building DMG after code changes
+• ❌ Pushing to wrong repository (check remote URLs)
+• ❌ Creating release with incomplete changelog
+• ✅ Always verify DMG file exists before marking release complete
+• ✅ Test DMG installation before releasing
+• ✅ Include both signed and unsigned DMG if applicable

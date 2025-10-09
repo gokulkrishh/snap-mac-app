@@ -601,12 +601,10 @@ class AppKitMenuManager: NSObject, ObservableObject, NSMenuDelegate {
             NSEvent.removeMonitor(eventMonitor)
         }
         registeredShortcuts.removeAll()
-        print("🔄 Cleared all registered shortcuts")
     }
     
     private func registerGlobalShortcut(_ shortcutString: String, for layoutName: String) {
         guard let components = ShortcutFormatter.parse(displayString: shortcutString) else {
-            print("❌ Failed to parse shortcut '\(shortcutString)'")
             return
         }
         
@@ -614,13 +612,11 @@ class AppKitMenuManager: NSObject, ObservableObject, NSMenuDelegate {
         let modifiers = components.modifiers
         
         guard modifiers != 0 else {
-            print("⚠️ Ignoring shortcut '\(shortcutString)' without modifiers")
             return
         }
         
         // Check for duplicate shortcuts
         if registeredShortcuts[shortcutString] != nil {
-            print("⚠️ Shortcut '\(shortcutString)' already registered")
             return
         }
         
@@ -641,7 +637,6 @@ class AppKitMenuManager: NSObject, ObservableObject, NSMenuDelegate {
             let modifiersMatch = actualRelevantModifiers == expectedRelevantModifiers
             
             if keyMatches && modifiersMatch {
-                print("🎯 Intercepted shortcut '\(shortcutString)' - loading layout '\(layoutName)'")
                 
                 // Execute immediately on main thread
                 DispatchQueue.main.async {
@@ -652,11 +647,7 @@ class AppKitMenuManager: NSObject, ObservableObject, NSMenuDelegate {
         
         if let monitor = eventMonitor {
             registeredShortcuts[shortcutString] = (layoutName: layoutName, eventMonitor: monitor)
-            print("✅ Successfully registered shortcut '\(shortcutString)' for layout '\(layoutName)'")
-            print("📋 KeyCode: \(keyCode), Modifiers: \(modifiers)")
-            print("🎯 Monitoring global events - will intercept when pressed")
         } else {
-            print("❌ Failed to register shortcut '\(shortcutString)'")
         }
     }
     

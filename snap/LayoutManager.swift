@@ -48,7 +48,6 @@ final class LayoutManager: ObservableObject {
         do {
             layouts = try storage.loadLayouts()
         } catch {
-            NSLog("Snap.LayoutManager: failed to load layouts (%@)", error.localizedDescription)
             layouts = [:]
         }
     }
@@ -57,7 +56,6 @@ final class LayoutManager: ObservableObject {
         do {
             try storage.saveLayouts(layouts)
         } catch {
-            NSLog("Snap.LayoutManager: failed to persist layouts (%@)", error.localizedDescription)
         }
     }
 
@@ -163,7 +161,6 @@ final class LayoutManager: ObservableObject {
                 do {
                     try await NSWorkspace.shared.openApplication(at: url, configuration: .init())
                 } catch {
-                    NSLog("Snap.LayoutManager: unable to launch app for layout (%@)", error.localizedDescription)
                 }
                 targetApp = NSWorkspace.shared.runningApplications.first(where: { $0.localizedName == saved.ownerName })
             }
@@ -239,7 +236,6 @@ final class LayoutManager: ObservableObject {
             entry.app.activate(options: [.activateIgnoringOtherApps])
             AXUIElementSetAttributeValue(entry.windowElement, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
             AXUIElementSetAttributeValue(entry.windowElement, kAXMainAttribute as CFString, kCFBooleanTrue)
-            NSLog("Snap.LayoutManager: applied window '%@' for app '%@'", entry.resolvedTitle, entry.saved.ownerName)
         }
     }
 
