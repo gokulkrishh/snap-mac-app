@@ -504,11 +504,6 @@ class AppKitMenuManager: NSObject, ObservableObject, NSMenuDelegate {
             return nil
         }
         
-        if let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
-           !build.isEmpty {
-            return formattedVersionText("Version \(version) (\(build))")
-        }
-        
         return formattedVersionText("Version \(version)")
     }
 
