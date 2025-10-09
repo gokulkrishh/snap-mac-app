@@ -17,7 +17,7 @@ class CustomMenu: NSMenu {
 }
 
 class AppKitMenuManager: NSObject, ObservableObject, NSMenuDelegate {
-    @Published var layouts: [String: NSDictionary] = [:]
+    @Published var layouts: [String: LayoutManager.StoredLayout] = [:]
     private var statusItem: NSStatusItem?
     private var menu: NSMenu?
     private let layoutManager = LayoutManager.shared
@@ -73,11 +73,7 @@ class AppKitMenuManager: NSObject, ObservableObject, NSMenuDelegate {
         menu?.delegate = self
         
         // Show saved layouts directly in main menu
-        let allLayouts = layouts.sorted {
-            let date1 = $0.value["date"] as? Date ?? Date.distantPast
-            let date2 = $1.value["date"] as? Date ?? Date.distantPast
-            return date1 > date2  // Newest first (most recent creation date)
-        }
+        let allLayouts = layouts.sorted { $0.value.date > $1.value.date }
         
         if !allLayouts.isEmpty {
             // Add "Saved layouts" header
@@ -99,6 +95,13 @@ class AppKitMenuManager: NSObject, ObservableObject, NSMenuDelegate {
         
         menu?.addItem(NSMenuItem.separator())
         
+        if let versionTitle = makeVersionMenuTitle() {
+            let versionItem = NSMenuItem()
+            versionItem.isEnabled = false
+            versionItem.attributedTitle = versionTitle
+            menu?.addItem(versionItem)
+        }
+
         // Settings submenu
         let settingsItem = NSMenuItem(title: "Settings", action: nil, keyEquivalent: "")
         let settingsMenu = NSMenu()
@@ -212,109 +215,7 @@ class AppKitMenuManager: NSObject, ObservableObject, NSMenuDelegate {
     }
     
     private func getShortcutString(for layoutName: String) -> String {
-        if let layoutDict = layouts[layoutName],
-           let shortcut = layoutDict["shortcut"] as? String {
-            return shortcut
-        }
-        return ""
-    }
-    
-    private func shortcutDescription(keyCode: Int, modifiers: Int) -> String {
-        var parts: [String] = []
-        if UInt(modifiers) & NSEvent.ModifierFlags.command.rawValue != 0 { parts.append("⌘") }
-        if UInt(modifiers) & NSEvent.ModifierFlags.shift.rawValue != 0 { parts.append("⇧") }
-        if UInt(modifiers) & NSEvent.ModifierFlags.option.rawValue != 0 { parts.append("⌥") }
-        if UInt(modifiers) & NSEvent.ModifierFlags.control.rawValue != 0 { parts.append("⌃") }
-        
-        let key = keyName(for: keyCode)
-        parts.append(key)
-        return parts.joined(separator: "")
-    }
-    
-    private func keyName(for keyCode: Int) -> String {
-        // Simple mapping for common keys
-        switch keyCode {
-        case 0: return "A"
-        case 1: return "S"
-        case 2: return "D"
-        case 3: return "F"
-        case 4: return "H"
-        case 5: return "G"
-        case 6: return "Z"
-        case 7: return "X"
-        case 8: return "C"
-        case 9: return "V"
-        case 11: return "B"
-        case 12: return "Q"
-        case 13: return "W"
-        case 14: return "E"
-        case 15: return "R"
-        case 16: return "Y"
-        case 17: return "T"
-        case 18: return "1"
-        case 19: return "2"
-        case 20: return "3"
-        case 21: return "4"
-        case 22: return "6"
-        case 23: return "5"
-        case 24: return "="
-        case 25: return "9"
-        case 26: return "7"
-        case 27: return "-"
-        case 28: return "8"
-        case 29: return "0"
-        case 30: return "]"
-        case 31: return "O"
-        case 32: return "U"
-        case 33: return "["
-        case 34: return "I"
-        case 35: return "P"
-        case 37: return "L"
-        case 38: return "J"
-        case 39: return "'"
-        case 40: return "K"
-        case 41: return ";"
-        case 42: return "\\"
-        case 43: return ","
-        case 44: return "/"
-        case 45: return "N"
-        case 46: return "M"
-        case 47: return "."
-        case 50: return "`"
-        case 65: return "."
-        case 67: return "*"
-        case 69: return "+"
-        case 71: return "Clear"
-        case 75: return "/"
-        case 76: return "Enter"
-        case 78: return "-"
-        case 81: return "="
-        case 82: return "0"
-        case 83: return "1"
-        case 84: return "2"
-        case 85: return "3"
-        case 86: return "4"
-        case 87: return "5"
-        case 88: return "6"
-        case 89: return "7"
-        case 91: return "8"
-        case 92: return "9"
-        case 36: return "↩"
-        case 48: return "⇥"
-        case 49: return "Space"
-        case 51: return "⌫"
-        case 53: return "⎋"
-        case 54: return "⇧"
-        case 55: return "⌘"
-        case 56: return "⇧"
-        case 57: return "⇪"
-        case 58: return "⌥"
-        case 59: return "⌃"
-        case 60: return "⇧"
-        case 61: return "⌥"
-        case 62: return "⌃"
-        default: return "Key\(keyCode)"
-        }
+        layouts[layoutName]?.shortcut?.displayString ?? ""
     }
     
     // MARK: - Actions
@@ -504,7 +405,7 @@ class AppKitMenuManager: NSObject, ObservableObject, NSMenuDelegate {
     
     @objc private func clearShortcutAction(_ sender: Any) {
         guard let layoutName = currentShortcutLayoutName else { return }
-        layoutManager.setShortcut(for: layoutName, shortcut: nil)
+        layoutManager.setShortcut(for: layoutName, shortcutString: nil)
         currentShortcutWindow?.close()
         clearShortcutSession()
     }
@@ -519,7 +420,7 @@ class AppKitMenuManager: NSObject, ObservableObject, NSMenuDelegate {
               let shortcutField = currentShortcutField else { return }
         
         let shortcut = shortcutField.stringValue.isEmpty ? nil : shortcutField.stringValue
-        layoutManager.setShortcut(for: layoutName, shortcut: shortcut)
+        layoutManager.setShortcut(for: layoutName, shortcutString: shortcut)
         currentShortcutWindow?.close()
         clearShortcutSession()
     }
@@ -587,9 +488,7 @@ class AppKitMenuManager: NSObject, ObservableObject, NSMenuDelegate {
     }
     
     @objc private func deleteAllLayouts() {
-        // Clear all layouts
-        layoutManager.layouts.removeAll()
-        UserDefaults.standard.removeObject(forKey: "layouts")
+        layoutManager.deleteAllLayouts()
         refreshMenu()
     }
     
@@ -597,6 +496,28 @@ class AppKitMenuManager: NSObject, ObservableObject, NSMenuDelegate {
     @objc private func quitApp() {
         closeMenu()
         NSApplication.shared.terminate(nil)
+    }
+    
+    private func makeVersionMenuTitle() -> NSAttributedString? {
+        guard let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+              !version.isEmpty else {
+            return nil
+        }
+        
+        if let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+           !build.isEmpty {
+            return formattedVersionText("Version \(version) (\(build))")
+        }
+        
+        return formattedVersionText("Version \(version)")
+    }
+
+    private func formattedVersionText(_ text: String) -> NSAttributedString {
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.menuFont(ofSize: NSFont.smallSystemFontSize),
+            .foregroundColor: NSColor.secondaryLabelColor
+        ]
+        return NSAttributedString(string: text, attributes: attributes)
     }
     
     private func refreshMenu() {
@@ -642,16 +563,9 @@ class AppKitMenuManager: NSObject, ObservableObject, NSMenuDelegate {
         unregisterAllShortcuts()
         
         // Register shortcuts for layouts that have them
-        for (layoutName, layoutDict) in layouts {
-            // Handle both string and dictionary shortcut formats
-            if let shortcutString = layoutDict["shortcut"] as? String, !shortcutString.isEmpty {
-                registerGlobalShortcut(shortcutString, for: layoutName)
-            } else if let shortcutDict = layoutDict["shortcut"] as? [String: Any],
-                      let keyCode = shortcutDict["keyCode"] as? Int,
-                      let modifiers = shortcutDict["modifiers"] as? Int {
-                // Convert dictionary format to string format for consistency
-                let shortcutString = convertShortcutDictToString(keyCode: keyCode, modifiers: modifiers)
-                registerGlobalShortcut(shortcutString, for: layoutName)
+        for (layoutName, layout) in layouts {
+            if let shortcut = layout.shortcut {
+                registerGlobalShortcut(shortcut.displayString, for: layoutName)
             }
         }
         
@@ -682,91 +596,6 @@ class AppKitMenuManager: NSObject, ObservableObject, NSMenuDelegate {
         }
     }
     
-    
-    private func convertShortcutDictToString(keyCode: Int, modifiers: Int) -> String {
-        var parts: [String] = []
-        
-        if modifiers & Int(NSEvent.ModifierFlags.command.rawValue) != 0 {
-            parts.append("⌘")
-        }
-        if modifiers & Int(NSEvent.ModifierFlags.shift.rawValue) != 0 {
-            parts.append("⇧")
-        }
-        if modifiers & Int(NSEvent.ModifierFlags.option.rawValue) != 0 {
-            parts.append("⌥")
-        }
-        if modifiers & Int(NSEvent.ModifierFlags.control.rawValue) != 0 {
-            parts.append("⌃")
-        }
-        
-        let keyString = keyCodeToString(keyCode)
-        parts.append(keyString)
-        
-        return parts.joined(separator: "")
-    }
-    
-    private func keyCodeToString(_ keyCode: Int) -> String {
-        switch keyCode {
-        case 0: return "A"
-        case 1: return "S"
-        case 2: return "D"
-        case 3: return "F"
-        case 4: return "H"
-        case 5: return "G"
-        case 6: return "Z"
-        case 7: return "X"
-        case 8: return "C"
-        case 9: return "V"
-        case 11: return "B"
-        case 12: return "Q"
-        case 13: return "W"
-        case 14: return "E"
-        case 15: return "R"
-        case 16: return "Y"
-        case 17: return "T"
-        case 18: return "1"
-        case 19: return "2"
-        case 20: return "3"
-        case 21: return "4"
-        case 22: return "6"
-        case 23: return "5"
-        case 24: return "="
-        case 25: return "9"
-        case 26: return "7"
-        case 27: return "-"
-        case 28: return "8"
-        case 29: return "0"
-        case 30: return "]"
-        case 31: return "O"
-        case 32: return "U"
-        case 33: return "["
-        case 34: return "I"
-        case 35: return "P"
-        case 36: return "Return"
-        case 37: return "L"
-        case 38: return "J"
-        case 39: return "'"
-        case 40: return "K"
-        case 41: return ";"
-        case 42: return "\\"
-        case 43: return ","
-        case 44: return "/"
-        case 45: return "N"
-        case 46: return "M"
-        case 47: return "."
-        case 48: return "Tab"
-        case 49: return "Space"
-        case 50: return "`"
-        case 51: return "Delete"
-        case 53: return "Escape"
-        case 123: return "←"
-        case 124: return "→"
-        case 125: return "↓"
-        case 126: return "↑"
-        default: return "Unknown"
-        }
-    }
-    
     private func unregisterAllShortcuts() {
         for (_, (_, eventMonitor)) in registeredShortcuts {
             NSEvent.removeMonitor(eventMonitor)
@@ -776,8 +605,16 @@ class AppKitMenuManager: NSObject, ObservableObject, NSMenuDelegate {
     }
     
     private func registerGlobalShortcut(_ shortcutString: String, for layoutName: String) {
-        guard let (keyCode, modifiers) = parseShortcutString(shortcutString) else {
+        guard let components = ShortcutFormatter.parse(displayString: shortcutString) else {
             print("❌ Failed to parse shortcut '\(shortcutString)'")
+            return
+        }
+        
+        let keyCode = components.keyCode
+        let modifiers = components.modifiers
+        
+        guard modifiers != 0 else {
+            print("⚠️ Ignoring shortcut '\(shortcutString)' without modifiers")
             return
         }
         
@@ -823,111 +660,6 @@ class AppKitMenuManager: NSObject, ObservableObject, NSMenuDelegate {
         }
     }
     
-    private func parseShortcutString(_ shortcutString: String) -> (keyCode: UInt16, modifiers: UInt)? {
-        var modifiers: UInt = 0
-        var keyString = shortcutString.trimmingCharacters(in: .whitespacesAndNewlines)
-        
-        // Validate input
-        guard !keyString.isEmpty else {
-            return nil
-        }
-        
-        // Parse modifier flags
-        if keyString.contains("⌘") {
-            modifiers |= NSEvent.ModifierFlags.command.rawValue
-            keyString = keyString.replacingOccurrences(of: "⌘", with: "")
-        }
-        if keyString.contains("⌥") {
-            modifiers |= NSEvent.ModifierFlags.option.rawValue
-            keyString = keyString.replacingOccurrences(of: "⌥", with: "")
-        }
-        if keyString.contains("⌃") {
-            modifiers |= NSEvent.ModifierFlags.control.rawValue
-            keyString = keyString.replacingOccurrences(of: "⌃", with: "")
-        }
-        if keyString.contains("⇧") {
-            modifiers |= NSEvent.ModifierFlags.shift.rawValue
-            keyString = keyString.replacingOccurrences(of: "⇧", with: "")
-        }
-        
-        // Clean up any remaining whitespace
-        keyString = keyString.trimmingCharacters(in: .whitespacesAndNewlines)
-        
-        // Require at least one modifier for global shortcuts
-        guard modifiers != 0 else {
-            return nil
-        }
-        
-        // Parse key code
-        guard let keyCode = stringToKeyCode(keyString) else {
-            return nil
-        }
-        
-        return (keyCode: keyCode, modifiers: modifiers)
-    }
-    
-    private func stringToKeyCode(_ keyString: String) -> UInt16? {
-        switch keyString {
-        case "A": return 0
-        case "S": return 1
-        case "D": return 2
-        case "F": return 3
-        case "H": return 4
-        case "G": return 5
-        case "Z": return 6
-        case "X": return 7
-        case "C": return 8
-        case "V": return 9
-        case "B": return 11
-        case "Q": return 12
-        case "W": return 13
-        case "E": return 14
-        case "R": return 15
-        case "Y": return 16
-        case "T": return 17
-        case "1": return 18
-        case "2": return 19
-        case "3": return 20
-        case "4": return 21
-        case "6": return 22
-        case "5": return 23
-        case "=": return 24
-        case "9": return 25
-        case "7": return 26
-        case "-": return 27
-        case "8": return 28
-        case "0": return 29
-        case "]": return 30
-        case "O": return 31
-        case "U": return 32
-        case "[": return 33
-        case "I": return 34
-        case "P": return 35
-        case "Return": return 36
-        case "L": return 37
-        case "J": return 38
-        case "'": return 39
-        case "K": return 40
-        case ";": return 41
-        case "\\": return 42
-        case ",": return 43
-        case "/": return 44
-        case "N": return 45
-        case "M": return 46
-        case ".": return 47
-        case "Tab": return 48
-        case "Space": return 49
-        case "`": return 50
-        case "Delete": return 51
-        case "Escape": return 53
-        case "←": return 123
-        case "→": return 124
-        case "↓": return 125
-        case "↑": return 126
-        default: return nil
-        }
-    }
-    
 }
 
 // MARK: - Key Capture View
@@ -960,87 +692,11 @@ class KeyCaptureView: NSView {
     
     override func keyDown(with event: NSEvent) {
         guard isCapturing else { return }
-        
-        let modifiers = event.modifierFlags
-        let keyCode = event.keyCode
-        
-        // Build shortcut string
-        var shortcutParts: [String] = []
-        
-        if modifiers.contains(.command) { shortcutParts.append("⌘") }
-        if modifiers.contains(.option) { shortcutParts.append("⌥") }
-        if modifiers.contains(.control) { shortcutParts.append("⌃") }
-        if modifiers.contains(.shift) { shortcutParts.append("⇧") }
-        
-        // Add the key
-        if let key = keyCodeToString(keyCode) {
-            shortcutParts.append(key)
-        }
-        
-        let shortcut = shortcutParts.joined(separator: "")
+
+        let relevantFlags: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
+        let modifiers = event.modifierFlags.intersection(relevantFlags).rawValue
+        let shortcut = ShortcutFormatter.displayString(for: event.keyCode, modifiers: modifiers)
         onKeyCaptured?(shortcut)
-    }
-    
-    private func keyCodeToString(_ keyCode: UInt16) -> String? {
-        switch keyCode {
-        case 0: return "A"
-        case 1: return "S"
-        case 2: return "D"
-        case 3: return "F"
-        case 4: return "H"
-        case 5: return "G"
-        case 6: return "Z"
-        case 7: return "X"
-        case 8: return "C"
-        case 9: return "V"
-        case 11: return "B"
-        case 12: return "Q"
-        case 13: return "W"
-        case 14: return "E"
-        case 15: return "R"
-        case 16: return "Y"
-        case 17: return "T"
-        case 18: return "1"
-        case 19: return "2"
-        case 20: return "3"
-        case 21: return "4"
-        case 22: return "6"
-        case 23: return "5"
-        case 24: return "="
-        case 25: return "9"
-        case 26: return "7"
-        case 27: return "-"
-        case 28: return "8"
-        case 29: return "0"
-        case 30: return "]"
-        case 31: return "O"
-        case 32: return "U"
-        case 33: return "["
-        case 34: return "I"
-        case 35: return "P"
-        case 36: return "Return"
-        case 37: return "L"
-        case 38: return "J"
-        case 39: return "'"
-        case 40: return "K"
-        case 41: return ";"
-        case 42: return "\\"
-        case 43: return ","
-        case 44: return "/"
-        case 45: return "N"
-        case 46: return "M"
-        case 47: return "."
-        case 48: return "Tab"
-        case 49: return "Space"
-        case 50: return "`"
-        case 51: return "Delete"
-        case 53: return "Escape"
-        case 123: return "←"
-        case 124: return "→"
-        case 125: return "↓"
-        case 126: return "↑"
-        default: return nil
-        }
     }
     
     func startCapturing() {

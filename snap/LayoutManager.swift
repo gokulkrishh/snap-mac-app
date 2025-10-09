@@ -1,379 +1,432 @@
 import SwiftUI
+import Combine
 import CoreGraphics
 import ApplicationServices
-import Combine
 import AppKit
 
 @MainActor
-class LayoutManager: ObservableObject {
-    static let shared = LayoutManager()
+final class LayoutManager: ObservableObject {
+    let objectWillChange = ObservableObjectPublisher()
     
-    @Published var layouts: [String: NSDictionary] = [:]
+    static let shared = LayoutManager()
+
+    struct StoredLayout: Codable, Sendable {
+        var capturedWindows: [CapturedWindow]
+        var date: Date
+        var shortcut: Shortcut?
+    }
+
+    struct CapturedWindow: Codable, Sendable {
+        let ownerName: String
+        let windowTitle: String
+        let frame: CGRect
+        let windowID: Int
+        let bundleIdentifier: String
+    }
+
+    struct Shortcut: Codable, Sendable {
+        let keyCode: UInt16
+        let modifiers: UInt
+
+        var displayString: String {
+            ShortcutFormatter.displayString(for: keyCode, modifiers: modifiers)
+        }
+    }
+
+    @Published private(set) var layouts: [String: StoredLayout] = [:]
+
     private let dynamicIconManager = DynamicIconManager.shared
+    private let storage = LayoutStorage()
 
     private init() {
         loadLayouts()
-        // Global shortcuts are now handled by AppKitMenuManager to avoid conflicts
     }
+
+    // MARK: - Persistence
 
     private func loadLayouts() {
-        self.layouts = UserDefaults.standard.dictionary(forKey: "layouts") as? [String: NSDictionary] ?? [:]
-    }
-    
-    func saveLayout() async {
-        await saveLayoutWithName(nil)
-    }
-    
-    func replaceLayout(name: String) async {
-        await saveLayoutWithName(name)
-    }
-    
-    private func saveLayoutWithName(_ layoutName: String?) async {
-        dynamicIconManager.startWindowOperation()
-        
-        // Request screen recording permission if not granted
-        if !CGPreflightScreenCaptureAccess() {
-            CGRequestScreenCaptureAccess()
-            // Wait a bit for the user to grant
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
+        do {
+            layouts = try storage.loadLayouts()
+        } catch {
+            NSLog("Snap.LayoutManager: failed to load layouts (%@)", error.localizedDescription)
+            layouts = [:]
         }
+    }
 
-        let options: CGWindowListOption = .optionOnScreenOnly // Only on-screen windows
-        guard let windowList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+    private func persistLayouts() {
+        do {
+            try storage.saveLayouts(layouts)
+        } catch {
+            NSLog("Snap.LayoutManager: failed to persist layouts (%@)", error.localizedDescription)
+        }
+    }
+
+    // MARK: - Capture & Restore
+
+    func saveLayout() async {
+        await saveLayout(withName: nil)
+    }
+
+    func replaceLayout(name: String) async {
+        await saveLayout(withName: name)
+    }
+
+    private func saveLayout(withName existingName: String?) async {
+        dynamicIconManager.startWindowOperation()
+        defer { dynamicIconManager.completeWindowOperation() }
+
+        guard await ensureScreenRecordingPermission() else {
             return
         }
 
-        var layoutData: [[String: Any]] = []
+        let bundleLookup = NSWorkspace.shared.runningApplications.reduce(into: [Int: String]()) { lookup, app in
+            lookup[Int(app.processIdentifier)] = app.bundleIdentifier ?? ""
+        }
 
-        // Get all running applications for bundle ids
-        let apps = NSWorkspace.shared.runningApplications
+        let capturedWindows = await Task.detached(priority: .userInitiated) { () -> [CapturedWindow] in
+            let options: CGWindowListOption = [.optionOnScreenOnly]
+            guard let windowList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+                return []
+            }
 
-        // System processes that shouldn't be included in layouts
-        let systemProcesses = ["Window Server", "Dock", "Finder", "SystemUIServer", "loginwindow"]
-        // Also exclude the Snap app itself since it's a menu bar app with no accessible windows
-        _ = systemProcesses + ["snap"]
+            let excludedOwners: Set<String> = [
+                "Window Server",
+                "Dock",
+                "Finder",
+                "SystemUIServer",
+                "loginwindow",
+                "Control Centre",
+                "Notification Centre",
+                "System Settings",
+                "Menu Bar",
+                "Wallpaper",
+                "snap"
+            ]
 
-        for window in windowList {
-            if let bounds = window[kCGWindowBounds as String] as? NSDictionary,
-               let ownerName = window[kCGWindowOwnerName as String] as? String,
-               let name = window[kCGWindowName as String] as? String,
-               let windowID = window[kCGWindowNumber as String] as? NSNumber {
-
-                // Skip system processes, UI elements, and the app itself
-                let obviousSystem = ["Window Server", "Dock", "Finder", "SystemUIServer", "loginwindow", "Control Centre", "Notification Centre", "System Settings", "Menu Bar", "Wallpaper", "snap"]
-                if !obviousSystem.contains(ownerName),
-                   let ownerPID = window[kCGWindowOwnerPID as String] as? NSNumber {
-                    // Get bundle identifier for reopening if needed
-                    let app = apps.first(where: { $0.processIdentifier == ownerPID.intValue })
-                    let bundleId = app?.bundleIdentifier ?? ""
-                    let layout: [String: Any] = [
-                        "owner": ownerName,
-                        "name": name,
-                        "bounds": bounds,
-                        "id": windowID.intValue,
-                        "bundleId": bundleId,
-                        "shortcut": NSNull()
-                    ]
-                    layoutData.append(layout)
+            return windowList.compactMap { windowInfo -> CapturedWindow? in
+                guard
+                    let ownerName = windowInfo[kCGWindowOwnerName as String] as? String,
+                    !excludedOwners.contains(ownerName),
+                    let windowTitle = windowInfo[kCGWindowName as String] as? String,
+                    let boundsDict = windowInfo[kCGWindowBounds as String] as? NSDictionary,
+                    let frame = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                    let windowNumber = windowInfo[kCGWindowNumber as String] as? NSNumber,
+                    let ownerPID = windowInfo[kCGWindowOwnerPID as String] as? NSNumber
+                else {
+                    return nil
                 }
+
+                let bundleIdentifier = bundleLookup[ownerPID.intValue] ?? ""
+                return CapturedWindow(
+                    ownerName: ownerName,
+                    windowTitle: windowTitle,
+                    frame: frame,
+                    windowID: windowNumber.intValue,
+                    bundleIdentifier: bundleIdentifier
+                )
             }
+        }.value
+
+        guard !capturedWindows.isEmpty else {
+            return
         }
 
-        var savedLayouts = UserDefaults.standard.dictionary(forKey: "layouts") as? [String: NSDictionary] ?? [:]
-        
-        let name: String
-        if let layoutName = layoutName {
-            // Replace existing layout
-            name = layoutName
-            // Preserve existing shortcut status
-            if let existingLayout = savedLayouts[layoutName] as? [String: Any] {
-                let data = try! JSONSerialization.data(withJSONObject: layoutData)
-                let dataString = data.base64EncodedString()
-                let shortcutValue = existingLayout["shortcut"] as? String ?? ""
-                let layoutDict: [String: Any] = [
-                    "data": dataString,
-                    "date": Date(),
-                    "shortcut": shortcutValue,
-                ]
-                savedLayouts[name] = layoutDict as NSDictionary
-            } else {
-                let data = try! JSONSerialization.data(withJSONObject: layoutData)
-                let dataString = data.base64EncodedString()
-                let layoutDict: [String: Any] = ["data": dataString, "date": Date()]
-                savedLayouts[name] = layoutDict as NSDictionary
-            }
-        } else {
-            // Create new layout
-            name = "Layout \(savedLayouts.count + 1)"
-            let data = try! JSONSerialization.data(withJSONObject: layoutData)
-            let dataString = data.base64EncodedString()
-            let layoutDict: [String: Any] = ["data": dataString, "date": Date()]
-            savedLayouts[name] = layoutDict as NSDictionary
-        }
-        
-        UserDefaults.standard.set(savedLayouts, forKey: "layouts")
-        UserDefaults.standard.synchronize()
-        DispatchQueue.main.async {
-            self.layouts = savedLayouts
-            self.dynamicIconManager.completeWindowOperation()
-        }
+        var updatedLayouts = layouts
+        let layoutName = existingName ?? makeUniqueDefaultName(existing: updatedLayouts)
+        let preservedShortcut = updatedLayouts[layoutName]?.shortcut
+        updatedLayouts[layoutName] = StoredLayout(
+            capturedWindows: capturedWindows,
+            date: Date(),
+            shortcut: preservedShortcut
+        )
+
+        layouts = updatedLayouts
+        persistLayouts()
     }
-
 
     func loadLayout(name: String) async {
-        if !AXIsProcessTrusted() {
-            let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-            if !AXIsProcessTrustedWithOptions(options) {
-                return
-            }
+        guard ensureAccessibilityPermission() else { return }
+        guard let storedLayout = layouts[name] else { return }
+
+        let filteredWindows = storedLayout.capturedWindows.filter { window in
+            !LegacyFilters.excludedOwners.contains(window.ownerName)
         }
 
-        guard let layouts = UserDefaults.standard.dictionary(forKey: "layouts") as? [String: NSDictionary],
-              let layoutDict = layouts[name] else {
-            return
-        }
-        
-        var data: Data
-        if let dataString = layoutDict["data"] as? String {
-            // New format: base64 encoded string
-            guard let decodedData = Data(base64Encoded: dataString) else { return }
-            data = decodedData
-        } else if let nsData = layoutDict["data"] as? Data {
-            // Old format: NSData
-            data = nsData
-        } else {
-            return
-        }
-        
-        guard let savedLayouts = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
-            return
-        }
+        var windowsToPosition: [(windowElement: AXUIElement, app: NSRunningApplication, saved: CapturedWindow, resolvedTitle: String)] = []
 
-        // Filter out system processes, UI elements, and excluded apps when loading (for backward compatibility)
-        let systemProcesses = ["Window Server", "Dock", "Finder", "SystemUIServer", "loginwindow", "Control Centre", "Notification Centre", "System Settings", "Menu Bar", "Wallpaper"]
-        let excludedApps = systemProcesses + ["snap"] // Exclude Snap app since it's a menu bar app
-        let filteredLayouts = savedLayouts.filter { saved in
-            if let owner = saved["owner"] as? String {
-                return !excludedApps.contains(owner)
-            }
-            return false
-        }
+        for saved in filteredWindows {
+            let runningApps = NSWorkspace.shared.runningApplications
+            var targetApp = runningApps.first(where: { $0.localizedName == saved.ownerName })
 
-        // Use Accessibility API for window manipulation - more reliable than AppleScript
-        // First, collect all windows that need to be positioned
-        var windowsToPosition: [(windowElement: AXUIElement, app: NSRunningApplication, saved: [String: Any], targetWindowTitle: String)] = []
-        
-        for (index, saved) in filteredLayouts.enumerated() {
-            guard let savedOwner = saved["owner"] as? String,
-                  let savedName = saved["name"] as? String,
-                  let bounds = saved["bounds"] as? [String: Any],
-                  let x = bounds["X"] as? Double,
-                  let y = bounds["Y"] as? Double,
-                  let width = bounds["Width"] as? Double,
-                  let height = bounds["Height"] as? Double else {
-                continue
+            if targetApp == nil, !saved.bundleIdentifier.isEmpty,
+               let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: saved.bundleIdentifier) {
+                do {
+                    try await NSWorkspace.shared.openApplication(at: url, configuration: .init())
+                } catch {
+                    NSLog("Snap.LayoutManager: unable to launch app for layout (%@)", error.localizedDescription)
+                }
+                targetApp = NSWorkspace.shared.runningApplications.first(where: { $0.localizedName == saved.ownerName })
             }
 
-            // Find the running application
-            let apps = NSWorkspace.shared.runningApplications
-            var app = apps.first(where: { $0.localizedName == savedOwner })
+            guard let app = targetApp else { continue }
 
-            // If app not running, try to open it
-            if app == nil, let bundleId = saved["bundleId"] as? String, !bundleId.isEmpty,
-               let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
-                try? await NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
-                // Refresh running apps immediately
-                let updatedApps = NSWorkspace.shared.runningApplications
-                app = updatedApps.first(where: { $0.localizedName == savedOwner })
-            }
-
-            guard let app = app else {
-                continue
-            }
-
-            let pid = app.processIdentifier
-            let appElement = AXUIElementCreateApplication(pid)
-
-            // Get the windows
+            let appElement = AXUIElementCreateApplication(app.processIdentifier)
             var value: CFTypeRef?
             let result = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &value)
-            guard result == AXError.success else {
-                continue
-            }
+            guard result == .success, let windows = value as? [AXUIElement] else { continue }
 
-            let windows = value as! CFArray
-            var windowFound = false
+            var resolvedWindow: AXUIElement?
+            var resolvedTitle = ""
 
-            // Smart window selection: prioritize exact match, then best candidate
-            var targetWindowElement: AXUIElement?
-            var targetWindowTitle = ""
-            
-            // First pass: Look for exact title match
-            for i in 0..<CFArrayGetCount(windows) {
-                let window = CFArrayGetValueAtIndex(windows, i)
-                let windowElement = unsafeBitCast(window, to: AXUIElement.self)
-
-                var title: CFTypeRef?
-                AXUIElementCopyAttributeValue(windowElement, kAXTitleAttribute as CFString, &title)
-                let windowTitle = title as? String ?? ""
-
-                if windowTitle == savedName || (savedName.isEmpty && windowTitle.isEmpty) {
-                    targetWindowElement = windowElement
-                    targetWindowTitle = windowTitle
+            for window in windows {
+                var titleValue: CFTypeRef?
+                AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &titleValue)
+                let title = titleValue as? String ?? ""
+                if title == saved.windowTitle || (saved.windowTitle.isEmpty && title.isEmpty) {
+                    resolvedWindow = window
+                    resolvedTitle = title
                     break
                 }
             }
-            
-            // Second pass: If no exact match, find the best candidate
-            if targetWindowElement == nil && CFArrayGetCount(windows) > 0 {
-                // For browsers and apps with dynamic titles, prefer non-empty titles
-                // For apps with static titles, prefer the main window
+
+            if resolvedWindow == nil {
                 var bestWindow: AXUIElement?
                 var bestTitle = ""
                 var bestScore = -1
-                
-                for i in 0..<CFArrayGetCount(windows) {
-                    let window = CFArrayGetValueAtIndex(windows, i)
-                    let windowElement = unsafeBitCast(window, to: AXUIElement.self)
 
-                    var title: CFTypeRef?
-                    AXUIElementCopyAttributeValue(windowElement, kAXTitleAttribute as CFString, &title)
-                    let windowTitle = title as? String ?? ""
-                    
-                    // Score windows: non-empty titles get higher priority
-                    let score = windowTitle.isEmpty ? 0 : windowTitle.count
-                    
+                for window in windows {
+                    var titleValue: CFTypeRef?
+                    AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &titleValue)
+                    let title = titleValue as? String ?? ""
+                    let score = title.isEmpty ? 0 : title.count
+
                     if score > bestScore {
                         bestScore = score
-                        bestWindow = windowElement
-                        bestTitle = windowTitle
+                        bestWindow = window
+                        bestTitle = title
                     }
                 }
-                
+
                 if let bestWindow = bestWindow {
-                    targetWindowElement = bestWindow
-                    targetWindowTitle = bestTitle
-                } else {
-                    // Fallback to first window
-                    let window = CFArrayGetValueAtIndex(windows, 0)
-                    targetWindowElement = unsafeBitCast(window, to: AXUIElement.self)
-                    
-                    var title: CFTypeRef?
-                    AXUIElementCopyAttributeValue(targetWindowElement!, kAXTitleAttribute as CFString, &title)
-                    targetWindowTitle = title as? String ?? ""
+                    resolvedWindow = bestWindow
+                    resolvedTitle = bestTitle
+                } else if let firstWindow = windows.first {
+                    resolvedWindow = firstWindow
+                    var titleValue: CFTypeRef?
+                    AXUIElementCopyAttributeValue(firstWindow, kAXTitleAttribute as CFString, &titleValue)
+                    resolvedTitle = titleValue as? String ?? ""
                 }
             }
-            
-            // Collect window for positioning
-            if let windowElement = targetWindowElement {
-                windowsToPosition.append((windowElement: windowElement, app: app, saved: saved, targetWindowTitle: targetWindowTitle))
-                windowFound = true
+
+            if let windowElement = resolvedWindow {
+                windowsToPosition.append((windowElement, app, saved, resolvedTitle))
             }
         }
-        
-        // Now position all windows first
-        for (windowElement, app, saved, targetWindowTitle) in windowsToPosition {
-            guard let bounds = saved["bounds"] as? [String: Any],
-                  let x = bounds["X"] as? Double,
-                  let y = bounds["Y"] as? Double,
-                  let width = bounds["Width"] as? Double,
-                  let height = bounds["Height"] as? Double else {
-                continue
-            }
-            
-            let targetPosition = CGPoint(x: x, y: y)
-            let targetSize = CGSize(width: width, height: height)
-            
-            // Set position
-            var position = targetPosition
-            let posValue = AXValueCreate(.cgPoint, &position)
-            let posResult = AXUIElementSetAttributeValue(windowElement, kAXPositionAttribute as CFString, posValue!)
-            if posResult != AXError.success {
-                continue
+
+        for entry in windowsToPosition {
+            var position = CGPoint(x: entry.saved.frame.origin.x, y: entry.saved.frame.origin.y)
+            if let positionValue = AXValueCreate(.cgPoint, &position) {
+                AXUIElementSetAttributeValue(entry.windowElement, kAXPositionAttribute as CFString, positionValue)
             }
 
-            // Set size
-            var size = targetSize
-            let sizeValue = AXValueCreate(.cgSize, &size)
-            let sizeResult = AXUIElementSetAttributeValue(windowElement, kAXSizeAttribute as CFString, sizeValue!)
-            if sizeResult != AXError.success {
-                continue
+            var size = CGSize(width: entry.saved.frame.width, height: entry.saved.frame.height)
+            if let sizeValue = AXValueCreate(.cgSize, &size) {
+                AXUIElementSetAttributeValue(entry.windowElement, kAXSizeAttribute as CFString, sizeValue)
             }
-            
-            print("📐 Positioned window '\(targetWindowTitle)' at (\(x), \(y)) with size \(width)x\(height)")
         }
-        
-        // Now bring windows to front in reverse order (last window becomes frontmost)
-        for (windowElement, app, saved, targetWindowTitle) in windowsToPosition.reversed() {
-            guard let savedOwner = saved["owner"] as? String else { continue }
-            
-            // Method 1: Activate the application first
-            app.activate(options: [.activateIgnoringOtherApps])
-            
-            // Method 2: Use Accessibility API to bring window to front
-            AXUIElementSetAttributeValue(windowElement, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-            
-            // Method 3: Set as main window
-            AXUIElementSetAttributeValue(windowElement, kAXMainAttribute as CFString, kCFBooleanTrue)
-            
-            print("🎯 Brought window '\(targetWindowTitle)' to front for app '\(savedOwner)'")
+
+        for entry in windowsToPosition.reversed() {
+            entry.app.activate(options: [.activateIgnoringOtherApps])
+            AXUIElementSetAttributeValue(entry.windowElement, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+            AXUIElementSetAttributeValue(entry.windowElement, kAXMainAttribute as CFString, kCFBooleanTrue)
+            NSLog("Snap.LayoutManager: applied window '%@' for app '%@'", entry.resolvedTitle, entry.saved.ownerName)
         }
     }
+
+    // MARK: - Layout Management
 
     func deleteLayout(name: String) {
-        var savedLayouts = UserDefaults.standard.dictionary(forKey: "layouts") as? [String: NSDictionary] ?? [:]
-        savedLayouts.removeValue(forKey: name)
-        UserDefaults.standard.set(savedLayouts, forKey: "layouts")
-        UserDefaults.standard.synchronize()
-        DispatchQueue.main.async {
-            self.layouts = savedLayouts
-        }
+        var updatedLayouts = layouts
+        guard updatedLayouts.removeValue(forKey: name) != nil else { return }
+        layouts = updatedLayouts
+        persistLayouts()
     }
-    
+
     func renameLayout(from oldName: String, to newName: String) {
-        var savedLayouts = UserDefaults.standard.dictionary(forKey: "layouts") as? [String: NSDictionary] ?? [:]
-        
-        // Check if new name already exists
-        if savedLayouts[newName] != nil {
-            return // Don't rename if new name already exists
-        }
-        
-        // Get the old layout data
-        if let oldLayout = savedLayouts[oldName] {
-            // Remove old layout and add with new name
-            savedLayouts.removeValue(forKey: oldName)
-            savedLayouts[newName] = oldLayout
-            
-            // Save to UserDefaults
-            UserDefaults.standard.set(savedLayouts, forKey: "layouts")
-            UserDefaults.standard.synchronize()
-            
-            // Update published property on main thread
-            DispatchQueue.main.async {
-                self.layouts = savedLayouts
-            }
-        }
+        guard oldName != newName else { return }
+        var updatedLayouts = layouts
+        guard let record = updatedLayouts.removeValue(forKey: oldName), updatedLayouts[newName] == nil else { return }
+        updatedLayouts[newName] = record
+        layouts = updatedLayouts
+        persistLayouts()
     }
-    
-    func setShortcut(for layoutName: String, shortcut: String?) {
-        var savedLayouts = UserDefaults.standard.dictionary(forKey: "layouts") as? [String: NSDictionary] ?? [:]
-        
-        if var layoutDict = savedLayouts[layoutName] as? [String: Any] {
-            if let shortcut = shortcut {
-                layoutDict["shortcut"] = shortcut
-            } else {
-                layoutDict.removeValue(forKey: "shortcut")
-            }
-            savedLayouts[layoutName] = layoutDict as NSDictionary
-            
-            // Save to UserDefaults
-            UserDefaults.standard.set(savedLayouts, forKey: "layouts")
-            UserDefaults.standard.synchronize()
-            
-            // Update published property on main thread
-            DispatchQueue.main.async {
-                self.layouts = savedLayouts
-            }
+
+    func deleteAllLayouts() {
+        layouts = [:]
+        persistLayouts()
+    }
+
+    func setShortcut(for layoutName: String, shortcutString: String?) {
+        var updatedLayouts = layouts
+        guard var record = updatedLayouts[layoutName] else { return }
+
+        if let shortcutString, let components = ShortcutFormatter.parse(displayString: shortcutString) {
+            record.shortcut = Shortcut(keyCode: components.keyCode, modifiers: components.modifiers)
+        } else {
+            record.shortcut = nil
         }
+
+        updatedLayouts[layoutName] = record
+        layouts = updatedLayouts
+        persistLayouts()
+    }
+
+    // MARK: - Permissions
+
+    private func ensureScreenRecordingPermission() async -> Bool {
+        if CGPreflightScreenCaptureAccess() {
+            return true
+        }
+
+        CGRequestScreenCaptureAccess()
+        // Give the system a moment to show the prompt.
+        try? await Task.sleep(nanoseconds: 2_000_000_000)
+        return CGPreflightScreenCaptureAccess()
+    }
+
+    private func ensureAccessibilityPermission() -> Bool {
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary
+        return AXIsProcessTrustedWithOptions(options)
+    }
+    // MARK: - Helpers
+
+    private func makeUniqueDefaultName(existing: [String: StoredLayout]) -> String {
+        var index = existing.count + 1
+        var candidate = "Layout \(index)"
+        while existing[candidate] != nil {
+            index += 1
+            candidate = "Layout \(index)"
+        }
+        return candidate
     }
 }
+
+// MARK: - Storage helpers
+
+private struct LayoutStorage {
+    private let storageKey = "layouts"
+
+    func loadLayouts() throws -> [String: LayoutManager.StoredLayout] {
+        let defaults = UserDefaults.standard
+
+        if let data = defaults.data(forKey: storageKey) {
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            return try decoder.decode([String: LayoutManager.StoredLayout].self, from: data)
+        }
+
+        if let legacy = defaults.dictionary(forKey: storageKey) as? [String: NSDictionary] {
+            let converted = LegacyLayoutConverter.convert(legacy: legacy)
+            try saveLayouts(converted)
+            return converted
+        }
+
+        return [:]
+    }
+
+    func saveLayouts(_ layouts: [String: LayoutManager.StoredLayout]) throws {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(layouts)
+        let defaults = UserDefaults.standard
+        defaults.set(data, forKey: storageKey)
+        defaults.synchronize()
+    }
+}
+
+private enum LegacyLayoutConverter {
+    static func convert(legacy: [String: NSDictionary]) -> [String: LayoutManager.StoredLayout] {
+        var layouts: [String: LayoutManager.StoredLayout] = [:]
+
+        for (name, dictionary) in legacy {
+            guard
+                let rawData = dictionary["data"] as? String ?? (dictionary["data"] as? Data).flatMap({ $0.base64EncodedString() }),
+                let layoutData = Data(base64Encoded: rawData)
+            else {
+                continue
+            }
+
+            guard
+                let windowArray = try? JSONSerialization.jsonObject(with: layoutData) as? [[String: Any]]
+            else {
+                continue
+            }
+
+            let capturedWindows = windowArray.compactMap(convertWindow(_:))
+            let date = dictionary["date"] as? Date ?? Date()
+            let shortcut = decodeShortcut(from: dictionary["shortcut"])
+
+            layouts[name] = LayoutManager.StoredLayout(
+                capturedWindows: capturedWindows,
+                date: date,
+                shortcut: shortcut
+            )
+        }
+
+        return layouts
+    }
+
+    private static func convertWindow(_ dictionary: [String: Any]) -> LayoutManager.CapturedWindow? {
+        guard
+            let ownerName = dictionary["owner"] as? String,
+            let windowTitle = dictionary["name"] as? String,
+            let boundsDict = dictionary["bounds"] as? NSDictionary,
+            let frame = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+            let windowID = dictionary["id"] as? Int
+        else {
+            return nil
+        }
+
+        let bundleIdentifier = dictionary["bundleId"] as? String ?? ""
+
+        return LayoutManager.CapturedWindow(
+            ownerName: ownerName,
+            windowTitle: windowTitle,
+            frame: frame,
+            windowID: windowID,
+            bundleIdentifier: bundleIdentifier
+        )
+    }
+
+    private static func decodeShortcut(from object: Any?) -> LayoutManager.Shortcut? {
+        if let shortcutString = object as? String,
+           let components = ShortcutFormatter.parse(displayString: shortcutString) {
+            return LayoutManager.Shortcut(keyCode: components.keyCode, modifiers: components.modifiers)
+        }
+
+        if let shortcutDict = object as? [String: Any],
+           let keyCode = shortcutDict["keyCode"] as? Int,
+           let modifiers = shortcutDict["modifiers"] as? Int {
+            return LayoutManager.Shortcut(keyCode: UInt16(keyCode), modifiers: UInt(modifiers))
+        }
+
+        return nil
+    }
+}
+
+private enum LegacyFilters {
+    static let excludedOwners: Set<String> = [
+        "Window Server",
+        "Dock",
+        "Finder",
+        "SystemUIServer",
+        "loginwindow",
+        "Control Centre",
+        "Notification Centre",
+        "System Settings",
+        "Menu Bar",
+        "Wallpaper",
+        "snap"
+    ]
+}
+
