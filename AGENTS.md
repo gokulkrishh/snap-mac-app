@@ -169,6 +169,11 @@ These are practices (some new, some evergreen) that I consider especially import
 • ❌ Not building DMG after code changes
 • ❌ Pushing to wrong repository (check remote URLs)
 • ❌ Creating release with incomplete changelog
+• ❌ **Uploading multiple DMG files with different names** (e.g., "app-v1.0.dmg" and "app-v1.0-updated.dmg")
+• ❌ **Leaving old/duplicate DMG files in release** - confuses users and clutters release page
 • ✅ Always verify DMG file exists before marking release complete
 • ✅ Test DMG installation before releasing
+• ✅ **Use consistent DMG naming**: "AppName-v1.0.0.dmg" format only
+• ✅ **Replace, don't add**: If rebuilding DMG, delete old one first, then upload new one
+• ✅ **Keep only the latest DMG** in each release
 • ✅ Include both signed and unsigned DMG if applicable
