@@ -3,20 +3,14 @@
 <plist version="1.0">
 <dict>
     <key>method</key>
-    <string>mac-application</string>
-    <key>destination</key>
-    <string>export</string>
+    <string>developer-id</string>
     <key>signingStyle</key>
-    <string>automatic</string>
+    <string>manual</string>
+    <key>signingCertificate</key>
+    <string>Developer ID Application</string>
+    <key>teamID</key>
+    <string>68X3ZF8C95</string>
     <key>stripSwiftSymbols</key>
     <true/>
-    <key>teamID</key>
-    <string></string>
-    <key>uploadBitcode</key>
-    <false/>
-    <key>uploadSymbols</key>
-    <true/>
-    <key>compileBitcode</key>
-    <false/>
 </dict>
 </plist>

@@ -28,5 +28,9 @@
 	<string>Snap needs screen recording permissions to capture window positions and save layouts.</string>
 	<key>NSAppIconName</key>
 	<string>Snap</string>
+	<key>SUFeedURL</key>
+	<string>https://raw.githubusercontent.com/gokulkrishh/snap-mac-app/main/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>REPLACE_WITH_YOUR_SPARKLE_PUBLIC_KEY</string>
 </dict>
 </plist>

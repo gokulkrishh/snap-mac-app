@@ -1,0 +1,177 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+
+    env:
+      SCHEME: snap
+      PROJECT: snap.xcodeproj
+      APP_NAME: Snap
+      TEAM_ID: 68X3ZF8C95
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Import Code Signing Certificate
+        env:
+          CERTIFICATE_BASE64: ${{ secrets.CERTIFICATE_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.CERTIFICATE_PASSWORD }}
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD=$(openssl rand -base64 20)
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          echo -n "$CERTIFICATE_BASE64" | base64 --decode -o "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" \
+            -P "$CERTIFICATE_PASSWORD" \
+            -A -t cert -f pkcs12 \
+            -k "$KEYCHAIN_PATH"
+
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" \
+            "$KEYCHAIN_PATH"
+
+      - name: Get Version
+        id: version
+        run: echo "VERSION=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
+
+      - name: Build Archive
+        run: |
+          xcodebuild archive \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -archivePath "$RUNNER_TEMP/$APP_NAME.xcarchive" \
+            CODE_SIGN_STYLE=manual \
+            CODE_SIGN_IDENTITY="Developer ID Application" \
+            DEVELOPMENT_TEAM="$TEAM_ID" \
+            ENABLE_HARDENED_RUNTIME=YES \
+            OTHER_CODE_SIGN_FLAGS="--timestamp"
+
+      - name: Export Archive
+        run: |
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/$APP_NAME.xcarchive" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -exportOptionsPlist export_options.plist
+
+      - name: Notarize App
+        env:
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_KEY: ${{ secrets.APP_STORE_CONNECT_KEY }}
+        run: |
+          APP_PATH=$(find "$RUNNER_TEMP/export" -name "*.app" -maxdepth 2 | head -1)
+          NOTARIZE_ZIP="$RUNNER_TEMP/notarize.zip"
+
+          ditto -c -k --keepParent "$APP_PATH" "$NOTARIZE_ZIP"
+
+          echo "$APP_STORE_CONNECT_KEY" > "$RUNNER_TEMP/AuthKey.p8"
+
+          xcrun notarytool submit "$NOTARIZE_ZIP" \
+            --key "$RUNNER_TEMP/AuthKey.p8" \
+            --key-id "$APP_STORE_CONNECT_KEY_ID" \
+            --issuer "$APP_STORE_CONNECT_ISSUER_ID" \
+            --wait \
+            --timeout 10m
+
+          xcrun stapler staple "$APP_PATH"
+
+      - name: Create Distribution ZIP
+        id: dist_zip
+        run: |
+          VERSION="${{ steps.version.outputs.VERSION }}"
+          APP_PATH=$(find "$RUNNER_TEMP/export" -name "*.app" -maxdepth 2 | head -1)
+          ZIP_PATH="$RUNNER_TEMP/$APP_NAME.zip"
+
+          ditto -c -k --keepParent "$APP_PATH" "$ZIP_PATH"
+
+          echo "zip_path=$ZIP_PATH" >> $GITHUB_OUTPUT
+
+      - name: Sign Update with Sparkle
+        id: sparkle
+        run: |
+          ZIP_PATH="${{ steps.dist_zip.outputs.zip_path }}"
+
+          curl -sL "https://github.com/sparkle-project/Sparkle/releases/download/2.9.2/Sparkle-2.9.2.tar.xz" \
+            -o "$RUNNER_TEMP/sparkle.tar.xz"
+          mkdir -p "$RUNNER_TEMP/sparkle"
+          tar -xJf "$RUNNER_TEMP/sparkle.tar.xz" -C "$RUNNER_TEMP/sparkle"
+
+          echo "${{ secrets.SPARKLE_PRIVATE_KEY }}" > "$RUNNER_TEMP/sparkle_ed_key"
+
+          SIGNATURE=$("$RUNNER_TEMP/sparkle/bin/sign_update" "$ZIP_PATH" \
+            -f "$RUNNER_TEMP/sparkle_ed_key")
+          FILE_LENGTH=$(wc -c < "$ZIP_PATH" | xargs)
+
+          echo "signature=$SIGNATURE" >> $GITHUB_OUTPUT
+          echo "length=$FILE_LENGTH" >> $GITHUB_OUTPUT
+
+      - name: Update Homebrew Cask
+        run: |
+          VERSION="${{ steps.version.outputs.VERSION }}"
+          SHA256=$(shasum -a 256 "${{ steps.dist_zip.outputs.zip_path }}" | awk '{print $1}')
+
+          sed -i '' "s/version \".*\"/version \"${VERSION}\"/" Casks/snap.rb
+          sed -i '' "s/sha256 \".*\"/sha256 \"${SHA256}\"/" Casks/snap.rb
+
+      - name: Update Appcast
+        run: |
+          VERSION="${{ steps.version.outputs.VERSION }}"
+          PUB_DATE=$(date -u +"%a, %d %b %Y %H:%M:%S +0000")
+          SIGNATURE="${{ steps.sparkle.outputs.signature }}"
+          LENGTH="${{ steps.sparkle.outputs.length }}"
+          REPO="gokulkrishh/snap-mac-app"
+          DOWNLOAD_URL="https://github.com/${REPO}/releases/download/v${VERSION}/$APP_NAME.zip"
+
+          cat > appcast.xml << APPCAST
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+  <channel>
+    <title>Snap</title>
+    <item>
+      <title>Version ${VERSION}</title>
+      <sparkle:version>${VERSION}</sparkle:version>
+      <sparkle:shortVersionString>${VERSION}</sparkle:shortVersionString>
+      <pubDate>${PUB_DATE}</pubDate>
+      <enclosure url="${DOWNLOAD_URL}"
+                 type="application/octet-stream"
+                 length="${LENGTH}"
+                 sparkle:edSignature="${SIGNATURE}"/>
+    </item>
+  </channel>
+</rss>
+APPCAST
+
+      - name: Commit Updated Files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add appcast.xml Casks/snap.rb
+          git commit -m "chore: update appcast and cask for v${{ steps.version.outputs.VERSION }}"
+          git push origin HEAD:main
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: "${{ steps.dist_zip.outputs.zip_path }}"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
